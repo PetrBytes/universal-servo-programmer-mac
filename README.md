@@ -2,7 +2,7 @@
 
 *Formerly Axon Servo Programmer (repo `axon-servo-programmer-mac`; old links redirect here).* An unofficial Mac app for programming **Axon servos** and **AGFRC servos** with the Axon (or AGFRC) USB programmer.
 
-> **Pre-release.** This is early software that has been tested against a simulated servo but only lightly on real hardware. Please read the [disclaimer](#disclaimer) before using it.
+> **Pre-release.** This is early software. It has been checked on real Axon MINI (AAS), Axon MAX (UPL) and AGFRC A81BHMW (AGF) servos, but not on every model or firmware. Please read the [disclaimer](#disclaimer) before using it.
 
 Axon servos are popular in FIRST Tech Challenge (FTC) because they are strong, programmable and report their position through a fourth feedback wire. The catch is that Axon's programming software only runs on Windows, so teams working on MacBooks end up borrowing a school laptop or a teammate's PC just to change a range or flip a servo's direction before a match. This app lets FTC teams (and anyone else using Axon servos) do all of that on a Mac: plug in the programmer, adjust settings like Range, Sensitivity and Inversion, and write them in seconds. The setting names match the Windows software, so existing team guides and tutorials still make sense.
 
@@ -15,7 +15,7 @@ Axon servos are popular in FIRST Tech Challenge (FTC) because they are strong, p
 
 ## Compatibility
 - Works with the original Axon Servo Programmer (USB ID `0471:13AA`), the one used with Axon's Windows software v1.0.5, and the servos that software can program (it detects them as **AAS** or **UPL** types). Tested against the Windows software with an original Axon MINI, which reads as AAS with the full settings page, and an original Axon MAX, which reads as UPL with only Inversion, PWM Power and ProPTL. Both apps show the same settings and values.
-- **AGFRC servos** (identify type `0x33`, shown as **AGF**), for example ones that read as **A81BHMW**. AGFRC's Windows software is a newer build of Axon's: same programmer, same packets, plus this extra servo type with a 43-byte settings block. Axon's software doesn't know the type, which is why these servos do nothing there. The AGF page shows the same settings as AGFRC's software (Travel Range L/R, Servo Neutral, Sensitivity, PWM Power, Damping, Soft Start level, Lose PPM Protection, Over Load Protection, OTP/OCP on firmware that has them, and the FUTABA SR / SANWA SR / FUTABA UR signal modes). Tested against a simulated servo built from the AGFRC software's encoder and decoder; not yet checked on real hardware.
+- **AGFRC servos** (identify type `0x33`, shown as **AGF**), for example ones that read as **A81BHMW**. AGFRC's Windows software is a newer build of Axon's: same programmer, same packets, plus this extra servo type with a 43-byte settings block. Axon's software doesn't know the type, which is why these servos do nothing there. The AGF page shows the same settings as AGFRC's software (Travel Range L/R, Servo Neutral, Sensitivity, PWM Power, Damping, Soft Start level, Lose PPM Protection, Over Load Protection, OTP/OCP on firmware that has them, and the FUTABA SR / SANWA SR / FUTABA UR signal modes). Reading and writing are confirmed working on a real AGFRC A81BHMW (firmware `V320102`). OTP/OCP has only been tested against the simulated servo so far, because that firmware doesn't have them.
 - **Axon MK2** (the newer MK2 programmer and MINI/MAX MK2 servos) uses Axon's separate "Software MK2". It hasn't been tested with this app. If an MK2 programmer has a different USB ID, the app simply won't see it and won't touch it.
 - Switching a servo between standard and continuous-rotation mode needs a **firmware flash**, which this app deliberately does not do. Use Axon's Windows software for that.
 
@@ -122,6 +122,8 @@ The byte layouts are documented in [`src/protocol.js`](src/protocol.js).
 
 ## Changelog
 Versions before 0.2.0 were released as "Axon Servo Programmer" and originally numbered 1.x (1.4.3 is now 0.1.43, 1.4.0 is 0.1.40, and so on).
+
+**0.2.2** – Help menu, About and update checks now point at the renamed repo (`universal-servo-programmer-mac`) directly instead of relying on GitHub's redirect. README updated: AGFRC support is confirmed on a real A81BHMW.
 
 **0.2.1** – Fixed a false "didn't verify" warning after writing AGFRC servos (the servo updates one of its own bytes after a write). Verification now checks the settings that were written, and the log names any byte that differs.
 

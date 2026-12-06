@@ -1,7 +1,7 @@
 {
   "name": "universal-servo-programmer",
   "productName": "Universal Servo Programmer",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Mac programmer for Axon and AGFRC servos (unofficial)",
   "main": "main.js",
   "license": "MIT",

@@ -17,11 +17,12 @@ Axon servos are popular in FIRST Tech Challenge (FTC) because they are strong, p
 - Works with the original Axon Servo Programmer (USB ID `0471:13AA`), the one used with Axon's Windows software v1.0.5, and the servos that software can program (it detects them as **AAS** or **UPL** types). Tested against the Windows software with an original Axon MINI, which reads as AAS with the full settings page, and an original Axon MAX, which reads as UPL with only Inversion, PWM Power and ProPTL. Both apps show the same settings and values.
 - **AGFRC servos** (identify type `0x33`, shown as **AGF**), for example ones that read as **A81BHMW**. AGFRC's Windows software is a newer build of Axon's: same programmer, same packets, plus this extra servo type with a 43-byte settings block. Axon's software doesn't know the type, which is why these servos do nothing there. The AGF page shows the same settings as AGFRC's software (Travel Range L/R, Servo Neutral, Sensitivity, PWM Power, Damping, Soft Start level, Lose PPM Protection, Over Load Protection, OTP/OCP on firmware that has them, and the FUTABA SR / SANWA SR / FUTABA UR signal modes). Reading and writing are confirmed working on a real AGFRC A81BHMW (firmware `V320102`). OTP/OCP has only been tested against the simulated servo so far, because that firmware doesn't have them.
 - **Axon MK2** (the newer MK2 programmer and MINI/MAX MK2 servos) uses Axon's separate "Software MK2". It hasn't been tested with this app. If an MK2 programmer has a different USB ID, the app simply won't see it and won't touch it.
-- Switching a servo between standard and continuous-rotation mode needs a **firmware flash**, which this app deliberately does not do. Use Axon's Windows software for that.
+- **Switch Mode (CR / Servo)** switches an original Axon MINI (`SA33`) or MAX (`SA81BHMW`) between Servo Mode and continuous-rotation (CR) Mode, like the **Mode** button in Axon's Windows software. It flashes one of Axon's own `.sfw` firmware files, which you download from [Axon's programmer page](https://docs.axon-robotics.com/archive/programmer#software-download) (the app doesn't include them). **Not yet tested on a real servo**: it was rebuilt from the Windows software and checked against a simulated boot loader with all four of Axon's files. Keep Axon's Windows software as a backup until it has been confirmed on hardware. Not available for AGF servos.
 
 ## Safety
 The app is built so it can't brick a servo:
-- Firmware commands are blocked at the lowest level; only read, write-settings, identify and factory-default commands can ever be sent.
+- Firmware commands are blocked at the lowest level; only read, write-settings, identify and factory-default commands can be sent, except by **Switch Mode**, which is the only code that can send the firmware commands and only while it runs.
+- **Switch Mode** checks everything before erasing: the file must be an Axon `.sfw` whose model matches the servo (an `SA33` file only goes on an `SA33` servo), it must be the servo you read, the servo's boot loader must match the file (the Windows "Error 1030" check), and the file may not touch the boot loader area or write anywhere it didn't erase first. Every erase and write must be confirmed by the servo, or the flash stops. If a flash stops part way, the servo keeps its boot loader, and **Switch Mode** offers to flash it again.
 - A write only changes the same bytes the Windows software changes. Calibration and identity bytes are always copied back unchanged.
 - Writes are refused if a different servo was plugged in since it was read, or if the servo's data looks blank or corrupted.
 - **Default (Factory)** only works on AAS servos. The Windows software greys it out for UPL and AGF servos, so this app does too.
@@ -56,7 +57,7 @@ The app is built so it can't brick a servo:
 | ProPTL (UPL servos) | ProPTL | 0–255, shown in seconds (30 = 3.0 s) |
 | Default | Default (Factory) | |
 
-Firmware updating is intentionally **not** included.
+Firmware updates other than Axon's Servo/CR Mode files are **not** included.
 
 ## Install
 1. Download the `.dmg` from [Releases](../../releases) (Apple Silicon).
@@ -105,6 +106,7 @@ in : [id, status, error, -, -, data...]
 | `0xCD` | Read the parameter block (95 bytes; 43 for AGF) |
 | `0xCB` | Write the parameter block |
 | `0x5A` | Factory default |
+| `0x80`–`0x83` | Firmware (Mode button only): enter boot loader, key exchange, erase/write step, leave boot loader. See [`src/protocol.js`](src/protocol.js) `flashFirmware` and [`src/firmware.js`](src/firmware.js) for the `.sfw` format. |
 
 Identify returns 4 bytes: type, then three firmware bytes (`V320102` = `32 01 02`). Types: `03` AAS, `04` UPL, `02` ANS, `33` AGF.
 
@@ -114,6 +116,7 @@ The byte layouts are documented in [`src/protocol.js`](src/protocol.js).
 
 ## Project layout
 - `src/protocol.js` – protocol + parameter encoding, with a simulated servo for tests and demo mode
+- `src/firmware.js` – reads and checks Axon `.sfw` Mode firmware files
 - `src/hid.js` – WebHID transport
 - `src/app.js`, `src/index.html`, `src/styles.css` – interface
 - `main.js`, `preload.js` – Electron main process

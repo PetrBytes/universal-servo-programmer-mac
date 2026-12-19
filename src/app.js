@@ -3,6 +3,7 @@
   'use strict';
   const A = window.Axon;
   const H = window.AxonHid;
+  const F = window.AxonFirmware;
 
   /* -------- native bridge (with browser fallbacks for development/tests) */
   const LS = {
@@ -28,6 +29,8 @@
     setState: () => {},
     saveProfile: async (n, d) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)])); a.download = n + '.servoprofile.json'; a.click(); return a.download; },
     openProfile: async () => null,
+    openFirmware: async () => null,
+    openAxonDownloads: async () => window.open(AXON_FW_PAGE),
     saveBackup: async () => null,
     listBackups: async () => [],
     confirm: async ({ message }) => window.confirm(message),
@@ -47,6 +50,7 @@
     })(),
   };
 
+  const AXON_FW_PAGE = 'https://docs.axon-robotics.com/archive/programmer#software-download';
   const $ = (id) => document.getElementById(id);
   const clone = (o) => JSON.parse(JSON.stringify(o));
   const POLL_MS = 400; // Windows polls every 300 ms
@@ -502,6 +506,10 @@
     const canReset = loaded && A.FACTORY_RESET.has(st.servo.family);
     $('btnFactory').disabled = !canReset || st.busy || !st.present;
     $('btnFactory').title = loaded && !canReset ? `Not available for ${st.servo.family} servos (greyed out in the Windows software too)` : '';
+    const canFlash = (loaded && A.FLASHABLE.has(st.servo.family) && st.present) || (!!st.repair && connected);
+    $('btnMode').disabled = !canFlash || st.busy;
+    $('btnMode').title = st.repair ? `Repair ${st.repair.model}: flash its firmware again`
+      : loaded && !A.FLASHABLE.has(st.servo.family) ? `Not available for ${st.servo.family} servos` : 'Switch between Servo Mode and CR (continuous rotation) Mode';
     $('btnProfileSave').disabled = !loaded;
     $('btnProfileOpen').disabled = st.busy;
     $('btnRestore').disabled = st.busy;
@@ -797,6 +805,69 @@
     } catch { /* shown */ }
   }
 
+  /*
+   * Switch Mode: flash one of Axon's .sfw firmware files (Servo Mode or CR Mode),
+   * exactly like the Windows tool's Mode button. The files come from Axon; the app
+   * doesn't ship them.
+   */
+  async function switchMode() {
+    if (!st.prog || st.busy) return;
+    const repair = st.repair;
+    if (!repair && (!st.servo || !st.present || !A.FLASHABLE.has(st.servo.family))) return;
+    if (!repair && dirty()) {
+      const ok = await native.confirm({ message: 'Discard unsaved changes?', detail: 'Write or discard your changes before switching mode.', ok: 'Discard', destructive: true });
+      if (!ok) return;
+    }
+    const file = await native.openFirmware();
+    if (!file) return;
+    let fw;
+    try { fw = F.parse(new Uint8Array(file.data)); }
+    catch (e) { toast(`${file.name}: ${e.message}`, 'bad'); return; }
+    const target = repair ? repair.model : (st.servo.name || '').replace(/ /g, '');
+    if (fw.model !== target) {
+      toast(`${file.name} is for ${fw.model} servos, but this servo is ${target || 'unnamed'}. Pick the file for ${target}.`, 'bad');
+      return;
+    }
+    const mode = F.guessMode(file.name);
+    const wrap = el('div');
+    wrap.appendChild(el('p', 'sheet-text', `${file.name}: firmware for ${fw.model}${mode ? `, ${mode} Mode` : ''} (${fw.records} records, ${fw.pages.length} pages).`));
+    wrap.appendChild(el('p', 'sheet-text', repair
+      ? 'The last flash didn’t finish, so the servo has no working firmware. This flashes it again.'
+      : `This replaces the servo’s firmware, like the Mode button in Axon’s Windows software. It takes about ${Math.max(5, Math.round(fw.steps.length * 0.04))} seconds.`));
+    wrap.appendChild(el('p', 'sheet-text', '⚠️ Don’t unplug the servo or the programmer until it says it’s done. If it stops halfway, the servo won’t work until it’s flashed again.'));
+    wrap.appendChild(el('p', 'sheet-text', 'Check the settings after switching. A backup of the current settings was saved when the servo was read.'));
+    const go = await sheet(`Flash ${mode ? mode + ' Mode' : 'firmware'} to ${target}?`, wrap, [
+      { label: 'Cancel', value: false, cls: 'subtle' },
+      { label: 'Flash Firmware', value: true, cls: 'primary danger' },
+    ]);
+    if (!go) return;
+    log(`Flashing ${file.name} to ${target}${repair ? ' (repair)' : ''}`, 'usb');
+    const expect = repair ? undefined : { family: st.servo.family, version: st.servo.version, block: Array.from(st.servo.block) };
+    try {
+      const r = await busy('Flashing firmware…', () => st.prog.flashFirmware(fw, {
+        expect, recover: repair ? { model: repair.model } : undefined,
+        onProgress: (n, t) => { $('statusSub').textContent = `Step ${n} of ${t} · Don’t unplug the servo`; },
+      }));
+      st.repair = null;
+      log(`Firmware flashed (${r.steps} steps, boot loader ${r.boot})`, 'ok');
+      toast(`Success! ${target} now has ${mode ? mode + ' Mode' : 'the new'} firmware.`, 'ok');
+      st.base = st.form = null; st.servo = null;
+      showEmpty('Firmware flashed', 'Reading the servo again… If nothing happens, unplug the servo and plug it back in.');
+      await new Promise((res) => setTimeout(res, 1500));
+      await readServo({ auto: true });
+    } catch (e) {
+      if (e && e.firmwareTouched) {
+        st.repair = { model: target };
+        st.base = st.form = null; st.servo = null;
+        log(`Flash stopped: ${e.message}`, 'bad');
+        showEmpty('Firmware not finished', `The flash stopped part way, so the servo won’t work yet. Keep it plugged in and press <b>Switch Mode</b> to flash ${target} again (any ${target} file works), or use Axon’s Windows software.`);
+      } else if (e) {
+        log(`Flash not started: ${e.message}`, 'warn');
+      }
+      updateButtons();
+    }
+  }
+
   async function saveProfile() {
     if (!st.form || !st.servo) return;
     const data = { app: 'axon-mac', format: 1, family: st.servo.family, servo: st.servo.name, settings: st.form };
@@ -1016,6 +1087,8 @@
   $('btnWrite').addEventListener('click', writeServo);
   $('btnRevert').addEventListener('click', revert);
   $('btnFactory').addEventListener('click', factoryReset);
+  $('btnMode').addEventListener('click', switchMode);
+  $('btnAxonFw').addEventListener('click', () => native.openAxonDownloads());
   $('btnProfileSave').addEventListener('click', saveProfile);
   $('btnProfileOpen').addEventListener('click', openProfile);
   $('btnRestore').addEventListener('click', restoreBackup);
@@ -1099,7 +1172,7 @@
   });
 
   native.onMenu((ch) => ({
-    read: () => readServo(), write: writeServo, revert, factory: factoryReset, restore: restoreBackup,
+    read: () => readServo(), write: writeServo, revert, factory: factoryReset, 'switch-mode': switchMode, restore: restoreBackup,
     'save-profile': saveProfile, 'open-profile': openProfile, demo: startDemo, log: toggleLogPref,
     settings: () => openPrefs(), home: goHome, 'check-updates': () => { openPrefs('updates'); checkUpdates(); },
   }[ch] || (() => {}))());

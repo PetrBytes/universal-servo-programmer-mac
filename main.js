@@ -223,6 +223,7 @@ function buildMenu() {
         { type: 'separator' },
         { label: 'Restore a Backup…', click: send('restore') },
         { label: 'Default (Factory Reset)…', click: send('factory') },
+        { label: 'Switch Mode (CR / Servo)…', click: send('switch-mode') },
         { type: 'separator' },
         { label: 'Demo Mode (no hardware)', click: send('demo') },
         { label: 'Back to Start Screen', click: send('home') },
@@ -360,6 +361,21 @@ ipcMain.handle('profile:open', async () => {
   const text = await fs.readFile(filePaths[0], 'utf8');
   return { name: path.basename(filePaths[0]), data: JSON.parse(text) };
 });
+
+// Axon's .sfw Mode firmware (Servo / CR). Read as bytes; parsed and checked in the renderer.
+ipcMain.handle('firmware:open', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+    title: 'Choose Axon Mode Firmware (.sfw)',
+    defaultPath: app.getPath('downloads'),
+    filters: [{ name: 'Axon Servo Firmware', extensions: ['sfw'] }],
+    properties: ['openFile'],
+  });
+  if (canceled || !filePaths[0]) return null;
+  const st = await fs.stat(filePaths[0]);
+  if (st.size > 256 * 1024) throw new Error('That file is too big to be Axon servo firmware.');
+  return { name: path.basename(filePaths[0]), data: Array.from(await fs.readFile(filePaths[0])) };
+});
+ipcMain.handle('open:axon-firmware', () => shell.openExternal('https://docs.axon-robotics.com/archive/programmer#software-download'));
 
 ipcMain.handle('backup:save', async (_e, data) => {
   const dir = backupsDir();

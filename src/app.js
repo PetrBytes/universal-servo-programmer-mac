@@ -679,13 +679,20 @@
     if (t) await t.close();
   }
 
+  // Demo Axon servo reads as an original Axon MINI (SA33), so Switch Mode shows real choices.
+  function demoServo(family) {
+    const m = new A.MockServo({ family });
+    if (family === A.FAMILY.AAS) 'SA33****'.split('').forEach((c, i) => (m.P[0x40 + i] = m.factory[0x40 + i] = c.charCodeAt(0)));
+    return m;
+  }
+
   async function startDemo() {
     if (st.mode === 'usb') { toast('Disconnect the programmer to use demo mode.', 'warn', { quiet: true }); return; }
     if (st.mode === 'demo') return;
     await detach();
     st.mode = 'demo';
     st.demoFamily = A.FAMILY.AAS;
-    st.mock = new A.MockServo();
+    st.mock = demoServo(A.FAMILY.AAS);
     st.prog = new A.Programmer(st.mock, { delay: 12 });
     log('Demo mode started (simulated programmer)', 'usb');
     $('demoPlug').textContent = 'Unplug servo';
@@ -829,8 +836,8 @@
       ul.appendChild(li);
     };
     const mine = F.CATALOG.filter((c) => c.model === target);
-    mine.forEach((c) => add(`${c.servo} · ${modeLabel(c.mode)}`, 'Official Axon file, downloaded from Axon and checked', true, c.id));
-    F.CATALOG.filter((c) => c.model !== target).forEach((c) => add(`${c.servo} · ${c.mode} Mode`, `For ${c.model} servos, not this one`, false));
+    mine.forEach((c) => add(`${c.model} · ${c.servo} · ${modeLabel(c.mode)}`, 'Official Axon file, downloaded from Axon and checked', true, c.id));
+    F.CATALOG.filter((c) => c.model !== target).forEach((c) => add(`${c.model} · ${c.servo} · ${c.mode} Mode`, `For ${c.model} servos. This servo reads as ${target || 'unnamed'}.`, false));
     F.UNAVAILABLE.forEach((u) => add(u.servo, u.why, false));
     wrap.appendChild(ul);
     if (!mine.length) wrap.appendChild(el('p', 'sheet-text', `There’s no built-in firmware for ${target}. You can still choose a .sfw file made for ${target}.`));
@@ -983,7 +990,7 @@
   // Demo mode: unplug the simulated servo, then plug in a simulated Axon or AGFRC-type servo.
   function demoPlugIn(family) {
     if (!st.mock || st.mock.present) return;
-    Object.assign(st.mock, new A.MockServo({ family }), { present: true });
+    Object.assign(st.mock, demoServo(family), { present: true });
     $('demoPlug').textContent = 'Unplug servo';
     syncDemoButtons();
     pollSoon();

@@ -507,10 +507,10 @@
     const canReset = loaded && A.FACTORY_RESET.has(st.servo.family);
     $('btnFactory').disabled = !canReset || st.busy || !st.present;
     $('btnFactory').title = loaded && !canReset ? `Not available for ${st.servo.family} servos (greyed out in the Windows software too)` : '';
-    const canFlash = (loaded && A.FLASHABLE.has(st.servo.family) && st.present) || (!!st.repair && connected);
+    const canFlash = (loaded && canSwitch(st.servo) && st.present) || (!!st.repair && connected);
     $('btnMode').disabled = !canFlash || st.busy;
     $('btnMode').title = st.repair ? `Repair ${st.repair.model}: flash its firmware again`
-      : loaded && !A.FLASHABLE.has(st.servo.family) ? `Not available for ${st.servo.family} servos` : 'Switch between Servo Mode and CR (continuous rotation) Mode';
+      : loaded && !canSwitch(st.servo) ? `No mode firmware for this ${st.servo.family} servo (${st.servo.name || 'unnamed'})` : 'Switch between Servo Mode and CR (continuous rotation) Mode';
     $('btnProfileSave').disabled = !loaded;
     $('btnProfileOpen').disabled = st.busy;
     $('btnRestore').disabled = st.busy;
@@ -820,9 +820,13 @@
    * not, is decrypted and fully checked, and must name the same model as the servo.
    */
   const setRepair = (r) => { st.repair = r; LS.set('flashRepair', r); };
+  const modelName = (s) => (s && s.name ? s.name.replace(/ /g, '') : '');
+  // Axon-type servos take any checked file for their model; AGF (AGFRC-type) servos only an official AGFRC file.
+  const allowedFor = (c, family) => !family || c.families.includes(family);
+  const canSwitch = (s) => A.FLASHABLE.has(s.family) || (s.family === A.FAMILY.AGF && F.CATALOG.some((c) => c.model === modelName(s) && allowedFor(c, s.family)));
   const modeLabel = (m) => (m === 'CR' ? 'CR Mode (continuous rotation)' : m === 'Servo' ? 'Servo Mode (normal)' : 'firmware');
 
-  function firmwarePicker(target, repairing) {
+  function firmwarePicker(target, repairing, family) {
     let chosen = null;
     const wrap = el('div');
     wrap.appendChild(el('p', 'sheet-text', repairing
@@ -835,15 +839,19 @@
       if (ok) li.addEventListener('click', () => { chosen = id; ul.querySelectorAll('li').forEach((x) => x.classList.toggle('sel', x === li)); });
       ul.appendChild(li);
     };
-    const mine = F.CATALOG.filter((c) => c.model === target);
-    mine.forEach((c) => add(`${c.model} · ${c.servo} · ${modeLabel(c.mode)}`, 'Official Axon file, downloaded from Axon and checked', true, c.id));
-    F.CATALOG.filter((c) => c.model !== target).forEach((c) => add(`${c.model} · ${c.servo} · ${c.mode} Mode`, `For ${c.model} servos. This servo reads as ${target || 'unnamed'}.`, false));
+    const mine = F.CATALOG.filter((c) => c.model === target && allowedFor(c, family));
+    mine.forEach((c) => add(`${c.model} · ${c.servo} · ${c.maker === 'AGFRC' && c.mode === 'CR' ? 'Winch Mode (continuous rotation)' : modeLabel(c.mode)}`, `Official ${c.maker} file, downloaded from ${c.maker} and checked`, true, c.id));
+    F.CATALOG.filter((c) => c.model === target && !allowedFor(c, family)).forEach((c) => add(`${c.model} · ${c.servo} · ${c.mode} Mode`, `Only for Axon-type servos. This one is ${family}.`, false));
+    const others = [...new Set(F.CATALOG.filter((c) => c.model !== target).map((c) => c.model))];
+    if (others.length) add('Firmware for other models', `${others.join(', ')}. This servo reads as ${target || 'unnamed'}, so they can’t be used on it.`, false);
     F.UNAVAILABLE.forEach((u) => add(u.servo, u.why, false));
     wrap.appendChild(ul);
     if (!mine.length) wrap.appendChild(el('p', 'sheet-text', `There’s no built-in firmware for ${target}. You can still choose a .sfw file made for ${target}.`));
+    const agf = family === A.FAMILY.AGF;
+    if (agf) wrap.appendChild(el('p', 'sheet-text', 'AGF servos can only take AGFRC’s official files, so choosing your own file is turned off for them.'));
     return sheet('Switch Mode', wrap, [
       { label: 'Cancel', value: null, cls: 'subtle' },
-      { label: 'Choose File from Mac…', value: 'file' },
+      ...(agf ? [] : [{ label: 'Choose File from Mac…', value: 'file' }]),
       { label: 'Next', value: 'pick', cls: 'primary' },
     ]).then((v) => (v === 'pick' ? (chosen ? { id: chosen } : 'none') : v));
   }
@@ -852,14 +860,15 @@
     if (!st.prog || st.busy) return;
     // A servo that reads fine is flashed normally, whatever a past failed flash left behind.
     const repair = st.repair && !(st.servo && st.present) ? st.repair : null;
-    if (!repair && (!st.servo || !st.present || !A.FLASHABLE.has(st.servo.family))) return;
+    if (!repair && (!st.servo || !st.present || !canSwitch(st.servo))) return;
     if (!repair && dirty()) {
       const ok = await native.confirm({ message: 'Discard unsaved changes?', detail: 'Write or discard your changes before switching mode.', ok: 'Discard', destructive: true });
       if (!ok) return;
     }
     const target = repair ? repair.model : (st.servo.name || '').replace(/ /g, '');
-    let pick = await firmwarePicker(target, !!repair);
-    while (pick === 'none') { toast('Pick a firmware first, or choose a file.', 'warn', { quiet: true }); pick = await firmwarePicker(target, !!repair); }
+    const family = repair ? repair.family : st.servo.family;
+    let pick = await firmwarePicker(target, !!repair, family);
+    while (pick === 'none') { toast('Pick a firmware first, or choose a file.', 'warn', { quiet: true }); pick = await firmwarePicker(target, !!repair, family); }
     if (!pick) return;
 
     let file;
@@ -872,20 +881,25 @@
     let fw, entry;
     try {
       fw = F.parse(new Uint8Array(file.data));
-      entry = await F.official(file.data);
+      entry = await F.official(file.data, family);
     } catch (e) { toast(`${file.name}: ${e.message}`, 'bad'); return; }
     if (fw.model !== target) {
       toast(`${file.name} is for ${fw.model} servos, but this servo is ${target || 'unnamed'}. Nothing was flashed.`, 'bad');
       return;
     }
+    if (family === A.FAMILY.AGF && !(entry && allowedFor(entry, family))) {
+      toast('AGF servos can only take AGFRC’s official firmware for their model. Nothing was flashed.', 'bad');
+      return;
+    }
     const mode = entry ? entry.mode : F.guessMode(file.name);
     const wrap = el('div');
-    wrap.appendChild(el('p', 'sheet-text', `${entry ? `${entry.servo}, ${modeLabel(entry.mode)}. Official Axon file (checksum verified).` : `${file.name}: firmware for ${fw.model}${mode ? `, ${mode} Mode` : ''}.`}`));
+    wrap.appendChild(el('p', 'sheet-text', `${entry ? `${entry.servo}, ${modeLabel(entry.mode)}. Official ${entry.maker} file (checksum verified).` : `${file.name}: firmware for ${fw.model}${mode ? `, ${mode} Mode` : ''}.`}`));
     if (!entry) wrap.appendChild(el('p', 'sheet-text', '⚠️ This isn’t one of Axon’s official files. It passed every check the app can do, but only flash files you trust.'));
     wrap.appendChild(el('p', 'sheet-text', repair
       ? 'The last flash didn’t finish, so the servo has no working firmware. This flashes it again.'
       : `This replaces the servo’s firmware. It takes about ${Math.max(5, Math.round(fw.steps.length * 0.04))} seconds.`));
     wrap.appendChild(el('p', 'sheet-text', '⚠️ Don’t unplug the servo or the programmer, and keep the Mac awake, until it says it’s done. If it stops halfway, the app will offer to flash it again.'));
+    if (entry && entry.maker === 'AGFRC') wrap.appendChild(el('p', 'sheet-text', 'Some AGFRC files change how the servo reports itself (for example an AGF-type SA33 shows up as AAS after AGFRC’s 2020 Regular firmware). The app reads it again afterwards and shows the matching settings page.'));
     wrap.appendChild(el('p', 'sheet-text', 'Check the settings afterwards. A backup of the current settings was saved when the servo was read.'));
     const go = await sheet(`Flash ${mode ? mode + ' Mode' : 'firmware'} to ${target}?`, wrap, [
       { label: 'Cancel', value: false, cls: 'subtle' },
@@ -896,7 +910,7 @@
     const expect = repair ? undefined : { family: st.servo.family, version: st.servo.version, block: Array.from(st.servo.block) };
     try {
       const r = await busy('Flashing firmware…', () => st.prog.flashFirmware(fw, {
-        expect, recover: repair ? { model: repair.model } : undefined,
+        expect, official: entry || undefined, recover: repair ? { model: repair.model, family: repair.family } : undefined,
         onProgress: (n, t) => { $('statusSub').textContent = `Step ${n} of ${t} · Don’t unplug the servo`; },
       }));
       if (repair) setRepair(null);
@@ -908,7 +922,7 @@
       await readServo({ auto: true });
     } catch (e) {
       if (e && e.firmwareTouched) {
-        setRepair({ model: target });
+        setRepair({ model: target, family });
         st.base = st.form = null; st.servo = null;
         log(`Flash stopped: ${e.message}`, 'bad');
         showRepair();

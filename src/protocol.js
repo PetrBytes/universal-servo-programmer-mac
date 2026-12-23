@@ -694,24 +694,35 @@
      * Every erase must answer 0x55 and every write must echo the record's
      * checksum, or the flash stops and the boot loader is told to stop (0x83).
      *
-     * recover: { model } to re-flash a servo whose firmware a failed flash
+     * official: the AxonFirmware catalog entry this file is (by SHA-256), if any.
+     *   AGF servos accept only an official file whose entry lists AGF.
+     * recover: { model, family } to re-flash a servo whose firmware a failed flash
      * already erased (it can't identify any more). Only the model remembered
      * from that servo is accepted. If the plugged-in servo does identify, the
      * normal checks apply instead, so a healthy servo of another model can't
      * receive the remembered model's firmware.
      */
-    flashFirmware(fw, { expect, recover, onProgress = () => {}, random = defaultRandom } = {}) {
+    flashFirmware(fw, { expect, recover, official, onProgress = () => {}, random = defaultRandom } = {}) {
       return this._lock(async () => {
         if (!fw || !fw.steps || !fw.model) throw new FlashError('No firmware file loaded.', { stage: 'check' });
         // A servo that still answers is never treated as "being repaired": it gets every normal check.
         let answers = null;
         if (recover) answers = await this._identify().then((id) => (id.family ? id : null), () => null);
         if (recover && !answers) {
+          if (recover.family === 'AGF' && !(official && official.families && official.families.includes('AGF') && official.model === fw.model)) {
+            throw new FlashError('This AGF servo can only be repaired with AGFRC’s official firmware for its model. Nothing was flashed.', { stage: 'check' });
+          }
           if (modelOf(recover.model) !== fw.model) throw new FlashError(`This firmware is for ${fw.model}, but the servo being repaired is ${recover.model}. Nothing was flashed.`, { stage: 'check' });
         } else {
           const id = answers || await this._identify();
           if (!id.family) throw new FlashError('No servo detected. Nothing was flashed.', { stage: 'check' });
-          if (!FLASHABLE.has(id.family)) throw new FlashError(`Mode switching isn't available for ${id.family} servos. Nothing was flashed.`, { stage: 'check' });
+          // AGF (AGFRC-type) servos: only a maker's official file listed for AGF servos, never a file of unknown origin.
+          const agfOk = id.family === 'AGF' && official && official.families && official.families.includes('AGF') && official.model === fw.model;
+          if (!FLASHABLE.has(id.family) && !agfOk) {
+            throw new FlashError(id.family === 'AGF'
+              ? 'AGF servos can only be switched with AGFRC’s official firmware for their model. Nothing was flashed.'
+              : `Mode switching isn't available for ${id.family} servos. Nothing was flashed.`, { stage: 'check' });
+          }
           const block = await this._read(CMD.READ_PARAMS, 0, blockLen(id.family));
           if (expect) {
             if (expect.family !== id.family || expect.version !== id.version) throw new FlashError('A different servo is plugged in now. Read it first. Nothing was flashed.', { stage: 'check' });

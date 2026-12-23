@@ -5,6 +5,7 @@ const fs = require('fs/promises');
 const fss = require('fs');
 const updater = require('./updater');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const Firmware = require('./src/firmware.js');
 
 const VENDOR_ID = 0x0471;
@@ -393,7 +394,7 @@ ipcMain.handle('firmware:get', async (_e, id) => {
   if (!entry || !Firmware.ALLOWED_DOWNLOAD.test(entry.url)) throw new Error('Unknown firmware.');
   const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
   const file = dataPath('firmware', `${entry.id}.sfw`);
-  const name = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
+  const name = entry.entry ? entry.entry.split('/').pop() : decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
   try {
     const b = await fs.readFile(file);
     if (sha(b) === entry.sha256) return { name, data: Array.from(b), official: entry.id, cached: true };
@@ -402,7 +403,10 @@ ipcMain.handle('firmware:get', async (_e, id) => {
   try { res = await net.fetch(entry.url, { redirect: 'error' }); }
   catch { throw new Error('Couldn’t download the firmware. Check the internet connection, or choose a file from this Mac.'); }
   if (!res.ok) throw new Error(`Couldn’t download the firmware (HTTP ${res.status}). Choose a file from this Mac instead.`);
-  const b = Buffer.from(await res.arrayBuffer());
+  let b = Buffer.from(await res.arrayBuffer());
+  if (b.length > 2 * 1024 * 1024) throw new Error('The download is too big to be servo firmware. Nothing was flashed.');
+  // AGFRC publishes its files inside zips: take the one listed file out of it.
+  if (entry.entry) b = Buffer.from(Firmware.zipEntry(b, entry.entry, (raw) => zlib.inflateRawSync(raw)));
   if (b.length !== entry.size || sha(b) !== entry.sha256) throw new Error('The downloaded firmware doesn’t match the known official file, so it won’t be used. Nothing was flashed.');
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, b);

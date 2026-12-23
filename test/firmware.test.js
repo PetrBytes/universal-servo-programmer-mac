@@ -122,7 +122,7 @@ test('AGF and ANS servos are refused', async () => {
   for (const family of [A.FAMILY.AGF, A.FAMILY.ANS]) {
     const m = new A.MockServo({ family });
     const p = new A.Programmer(m, { delay: 0 });
-    await assert.rejects(p.flashFirmware(F.parse(sfw(image()))), /isn't available/);
+    await assert.rejects(p.flashFirmware(F.parse(sfw(image()))), family === A.FAMILY.AGF ? /only be switched with AGFRC/ : /isn't available/);
     assert.equal(m.packets.filter((x) => A.FLASH_CMDS.has(x[1])).length, 0);
   }
 });
@@ -174,15 +174,83 @@ test('a servo that still answers never takes the repair shortcut', async () => {
   assert.equal(m.packets.filter((x) => A.FLASH_CMDS.has(x[1])).length, 0);
 });
 
-test('catalog: official entries are Axon links with pinned checksums', async () => {
+test('catalog: official entries are maker links with pinned checksums', async () => {
   for (const c of F.CATALOG) {
     assert.match(c.url, F.ALLOWED_DOWNLOAD);
     assert.match(c.sha256, /^[0-9a-f]{64}$/);
-    assert.ok(['SA33', 'SA81BHMW'].includes(c.model) && ['CR', 'Servo'].includes(c.mode));
+    assert.ok(['CR', 'Servo'].includes(c.mode));
+    assert.ok(Array.isArray(c.families) && c.families.length);
+    if (c.maker === 'Axon') assert.ok(!c.families.includes('AGF') && ['SA33', 'SA81BHMW'].includes(c.model));
+    if (c.maker === 'AGFRC') assert.ok(c.entry && c.url.endsWith('.zip'));
   }
+  // every model has both modes
+  const byModel = {};
+  for (const c of F.CATALOG) (byModel[c.maker + c.model] ||= new Set()).add(c.mode);
+  for (const k in byModel) assert.equal(byModel[k].size, 2, k);
   assert.equal(new Set(F.CATALOG.map((c) => c.id)).size, F.CATALOG.length);
   assert.ok(!F.ALLOWED_DOWNLOAD.test('https://evil.example/Axon_Mini_Servo_Mode.sfw?v=1'));
   assert.equal(await F.official(sfw(image())), null);
+});
+
+function agfSA33() {
+  const m = new A.MockServo({ family: A.FAMILY.AGF });
+  'SA33****'.split('').forEach((c, i) => (m.P[0x22 + i] = c.charCodeAt(0)));
+  return [m, new A.Programmer(m, { delay: 0 })];
+}
+
+test('AGF servos take only an official file whose entry lists AGF', async () => {
+  const fw = F.parse(sfw(image()));
+  const agfEntry = F.CATALOG.find((c) => c.id === 'agfrc-sa33-winch');
+  const axonEntry = F.CATALOG.find((c) => c.id === 'axon-mini-cr');
+  let [m, p] = agfSA33();
+  await assert.rejects(p.flashFirmware(fw), /only be switched with AGFRC/);
+  await assert.rejects(p.flashFirmware(fw, { official: axonEntry }), /only be switched with AGFRC/);
+  await assert.rejects(p.flashFirmware(fw, { official: { ...agfEntry, model: 'SA18' } }), /only be switched with AGFRC/);
+  assert.equal(m.packets.filter((x) => A.FLASH_CMDS.has(x[1])).length, 0);
+  await p.flashFirmware(fw, { official: agfEntry });
+  for (const [a, v] of fw.image) assert.equal(m.flash[a], v);
+  // the model check still applies with an official entry
+  [m, p] = agfSA33();
+  await assert.rejects(p.flashFirmware(F.parse(sfw(image({ model: 'SA18' }))), { official: { ...agfEntry, model: 'SA18' } }), /for SA18, but the servo is SA33/);
+});
+
+test('repairing an AGF servo needs the official AGFRC file', async () => {
+  const [m, p] = agfSA33();
+  const fw = F.parse(sfw(image()));
+  const agfEntry = F.CATALOG.find((c) => c.id === 'agfrc-sa33-winch');
+  m.failAt = 3;
+  await assert.rejects(p.flashFirmware(fw, { official: agfEntry }), (e) => e.firmwareTouched);
+  m.failAt = 0;
+  await assert.rejects(p.flashFirmware(fw, { recover: { model: 'SA33', family: 'AGF' } }), /official firmware/);
+  await p.flashFirmware(fw, { recover: { model: 'SA33', family: 'AGF' }, official: agfEntry });
+});
+
+test('official() prefers the entry allowed for the servo family', async () => {
+  // AGFRC's Regular SA33 file is byte-identical to Axon's MINI+ Servo Mode file
+  const a = F.CATALOG.find((c) => c.id === 'axon-mini-servo');
+  const g = F.CATALOG.find((c) => c.id === 'agfrc-sa33-servo');
+  assert.equal(a.sha256, g.sha256);
+});
+
+test('zipEntry reads stored and deflated files', () => {
+  const zlib = require('node:zlib');
+  const mk = (name, data, method) => {
+    const body = method === 8 ? zlib.deflateRawSync(data) : data;
+    const n = Buffer.from(name);
+    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(method, 8); local.writeUInt32LE(body.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(n.length, 26);
+    const cen = Buffer.alloc(46); cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(method, 10); cen.writeUInt32LE(body.length, 20); cen.writeUInt32LE(data.length, 24); cen.writeUInt16LE(n.length, 28); cen.writeUInt32LE(0, 42);
+    const localPart = Buffer.concat([local, n, body]);
+    const cenPart = Buffer.concat([cen, n]);
+    const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(cenPart.length, 12); end.writeUInt32LE(localPart.length, 16);
+    return Buffer.concat([localPart, cenPart, end]);
+  };
+  const data = crypto.randomBytes(3000);
+  for (const method of [0, 8]) {
+    const z = mk('dir/fw.sfw', data, method);
+    assert.deepEqual(Buffer.from(F.zipEntry(z, 'dir/fw.sfw', zlib.inflateRawSync)), data);
+    assert.throws(() => F.zipEntry(z, 'other.sfw', zlib.inflateRawSync), /wasn’t found/);
+  }
+  assert.throws(() => F.zipEntry(Buffer.alloc(100), 'x', zlib.inflateRawSync), /valid zip/);
 });
 
 test('the real Axon files parse, if present locally (not in the repo)', async (t) => {

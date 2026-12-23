@@ -696,15 +696,20 @@
      *
      * recover: { model } to re-flash a servo whose firmware a failed flash
      * already erased (it can't identify any more). Only the model remembered
-     * from that servo is accepted.
+     * from that servo is accepted. If the plugged-in servo does identify, the
+     * normal checks apply instead, so a healthy servo of another model can't
+     * receive the remembered model's firmware.
      */
     flashFirmware(fw, { expect, recover, onProgress = () => {}, random = defaultRandom } = {}) {
       return this._lock(async () => {
         if (!fw || !fw.steps || !fw.model) throw new FlashError('No firmware file loaded.', { stage: 'check' });
-        if (recover) {
+        // A servo that still answers is never treated as "being repaired": it gets every normal check.
+        let answers = null;
+        if (recover) answers = await this._identify().then((id) => (id.family ? id : null), () => null);
+        if (recover && !answers) {
           if (modelOf(recover.model) !== fw.model) throw new FlashError(`This firmware is for ${fw.model}, but the servo being repaired is ${recover.model}. Nothing was flashed.`, { stage: 'check' });
         } else {
-          const id = await this._identify();
+          const id = answers || await this._identify();
           if (!id.family) throw new FlashError('No servo detected. Nothing was flashed.', { stage: 'check' });
           if (!FLASHABLE.has(id.family)) throw new FlashError(`Mode switching isn't available for ${id.family} servos. Nothing was flashed.`, { stage: 'check' });
           const block = await this._read(CMD.READ_PARAMS, 0, blockLen(id.family));
@@ -841,6 +846,8 @@
       const r = new Uint8Array(64);
       r[0] = REPORT_ID; r[1] = 1; r[2] = 0;
       if (FLASH_CMDS.has(out[1])) return this._boot(out, r);
+      // A servo whose firmware was erased by an unfinished flash only answers its boot loader.
+      if (this.flashIncomplete && out[1] !== CMD.MODULE_STATUS && out[1] !== CMD.MODULE_INIT) { r[1] = 0; return r; }
       const cmd = out[1], addr = (out[2] << 8) | out[3], n = out[4];
       if (out[0] !== REPORT_ID || n > CHUNK) { r[1] = 0; return r; }
       if (!this.present && cmd !== CMD.MODULE_STATUS && cmd !== CMD.MODULE_INIT) { r[1] = 0; return r; }
@@ -875,7 +882,7 @@
       if (!this.present) { r[1] = 0; return r; }
       const cmd = out[1];
       if (cmd === FLASH.BOOT) {
-        this.inBoot = true; this.key = null;
+        this.inBoot = true; this.key = null; this.sessionFailed = false;
         const v = this.bootVersion || 'V1.2';
         const bb = this.bootBytes || [0x08, 0x01];
         r.set([...v].map((c) => c.charCodeAt(0)).concat(bb), 5);
@@ -884,6 +891,7 @@
       if (cmd === FLASH.END) {
         this.inBoot = false; this.key = null;
         this.ended = (out[3] === 0xff && out[4] === 0x55 && out[5] === 0xaa);
+        if (this.ended && !this.sessionFailed) this.flashIncomplete = false;
         r[5] = 0x55;
         return r;
       }
@@ -898,11 +906,12 @@
       if (!this.key) { r[1] = 0; return r; }
       const d = out.slice(3, 3 + FLASH_LEN).map((b, i) => b ^ this.key[i]);
       this.stepCount++;
-      if (this.failAt === this.stepCount) { r[5] = 0; return r; }
+      if (this.failAt === this.stepCount) { this.sessionFailed = true; r[5] = 0; return r; }
       if (d[0] === 0x0a) {
         const page = (d[1] << 8) | d[2];
         if (page < 0x400 || page % 0x200) { r[5] = 0; return r; }
         this.flash.fill(0xff, page, page + 0x200);
+        this.flashIncomplete = true;
         this.erasedPages.push(page);
         r[5] = 0x55;
         return r;

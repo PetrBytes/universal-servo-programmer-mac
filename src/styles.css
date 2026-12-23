@@ -326,6 +326,12 @@ select { height: 28px; border-radius: 7px; border: 1px solid var(--line); backgr
 .backup-list li:hover { background: var(--hover); }
 .backup-list li.sel { background: var(--accent-soft); }
 .backup-list small { color: var(--muted); }
+.fw-list { list-style: none; margin: 6px 0 4px; padding: 0; overflow: auto; }
+.fw-list li { padding: 8px 10px; border-radius: 8px; display: flex; flex-direction: column; gap: 2px; cursor: pointer; transition: background .12s; }
+.fw-list li span { color: var(--muted); font-size: 12px; }
+.fw-list li:hover:not(.off) { background: var(--hover); }
+.fw-list li.sel { background: var(--accent-soft); }
+.fw-list li.off { opacity: .45; cursor: default; }
 
 .welcome { background: var(--card); width: min(600px, 94vw); border-radius: 16px; padding: 22px 24px 18px; box-shadow: 0 24px 70px rgba(0,0,0,.35); animation: pop .2s ease-out; }
 .welcome-head { display: flex; gap: 14px; align-items: center; margin-bottom: 14px; }

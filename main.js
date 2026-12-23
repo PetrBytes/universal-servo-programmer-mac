@@ -1,9 +1,11 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, Menu, shell, nativeTheme, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, shell, nativeTheme, net, powerSaveBlocker } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
 const fss = require('fs');
 const updater = require('./updater');
+const crypto = require('crypto');
+const Firmware = require('./src/firmware.js');
 
 const VENDOR_ID = 0x0471;
 const PRODUCT_ID = 0x13aa;
@@ -160,7 +162,13 @@ nativeTheme.on('updated', () => { if (win) win.setBackgroundColor(bgColor()); })
 /* -------------------------------------------- quit / close protection */
 let rendererState = { busy: false, dirty: false };
 let allowQuit = false;
-ipcMain.on('state', (_e, s) => { rendererState = { busy: !!(s && s.busy), dirty: !!(s && s.dirty) }; });
+let sleepBlock = null;
+ipcMain.on('state', (_e, s) => {
+  rendererState = { busy: !!(s && s.busy), dirty: !!(s && s.dirty) };
+  // Keep the Mac from sleeping while the servo is being written or flashed.
+  if (rendererState.busy && sleepBlock === null) sleepBlock = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!rendererState.busy && sleepBlock !== null) { powerSaveBlocker.stop(sleepBlock); sleepBlock = null; }
+});
 
 function confirmQuitSync() {
   if (allowQuit) return true;
@@ -375,6 +383,32 @@ ipcMain.handle('firmware:open', async () => {
   if (st.size > 256 * 1024) throw new Error('That file is too big to be Axon servo firmware.');
   return { name: path.basename(filePaths[0]), data: Array.from(await fs.readFile(filePaths[0])) };
 });
+/*
+ * Built-in firmware: downloaded from the maker's own link only when picked, and
+ * only accepted if its SHA-256 matches the app's list. Verified copies are kept in
+ * the app's data folder so it also works offline (e.g. at a competition).
+ */
+ipcMain.handle('firmware:get', async (_e, id) => {
+  const entry = Firmware.CATALOG.find((c) => c.id === id);
+  if (!entry || !Firmware.ALLOWED_DOWNLOAD.test(entry.url)) throw new Error('Unknown firmware.');
+  const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  const file = dataPath('firmware', `${entry.id}.sfw`);
+  const name = decodeURIComponent(new URL(entry.url).pathname.split('/').pop());
+  try {
+    const b = await fs.readFile(file);
+    if (sha(b) === entry.sha256) return { name, data: Array.from(b), official: entry.id, cached: true };
+  } catch { /* not cached yet */ }
+  let res;
+  try { res = await net.fetch(entry.url, { redirect: 'error' }); }
+  catch { throw new Error('Couldn’t download the firmware. Check the internet connection, or choose a file from this Mac.'); }
+  if (!res.ok) throw new Error(`Couldn’t download the firmware (HTTP ${res.status}). Choose a file from this Mac instead.`);
+  const b = Buffer.from(await res.arrayBuffer());
+  if (b.length !== entry.size || sha(b) !== entry.sha256) throw new Error('The downloaded firmware doesn’t match the known official file, so it won’t be used. Nothing was flashed.');
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, b);
+  return { name, data: Array.from(b), official: entry.id, cached: false };
+});
+
 ipcMain.handle('open:axon-firmware', () => shell.openExternal('https://docs.axon-robotics.com/archive/programmer#software-download'));
 
 ipcMain.handle('backup:save', async (_e, data) => {

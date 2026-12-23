@@ -165,6 +165,38 @@
     return { model, boot, steps, pages: [...erased], records, bytes: total, image };
   }
 
+  /*
+   * Built-in list of official firmware. The files are NOT shipped with the app
+   * (they are Axon's): the app downloads them from Axon's own links when picked
+   * and refuses them unless the SHA-256 matches the file listed here, so a
+   * changed or broken download can never reach a servo.
+   * Source: https://docs.axon-robotics.com/archive/programmer (Software Download).
+   */
+  const AXON_CDN = 'https://cdn.shopify.com/s/files/1/0657/9182/0008/files/';
+  const CATALOG = [
+    { id: 'axon-mini-servo', maker: 'Axon', servo: 'Axon MINI+ (MK1)', model: 'SA33', mode: 'Servo', url: AXON_CDN + 'Axon_Mini_Servo_Mode.sfw?v=1679588434', size: 17216, sha256: 'c9f038a854629c1f237e5008c9444a829d2fe5744203bcc959c8fd0c2e95c2c3' },
+    { id: 'axon-mini-cr', maker: 'Axon', servo: 'Axon MINI+ (MK1)', model: 'SA33', mode: 'CR', url: AXON_CDN + 'Axon_Mini_Modified_CR_Mode.sfw?v=1679588434', size: 15136, sha256: '684ba8d5f904b183e635469b6f55341b0bf7cb49546a6f069d59504cf9ae6380' },
+    { id: 'axon-max-servo', maker: 'Axon', servo: 'Axon MAX+ (MK1)', model: 'SA81BHMW', mode: 'Servo', url: AXON_CDN + 'Axon_Max_Servo_Mode.sfw?v=1679588434', size: 17104, sha256: '6573946de5eeeb3dbf739ea79cfc71c649ba7cbd29bb3e781227a32cdca7db2e' },
+    { id: 'axon-max-cr', maker: 'Axon', servo: 'Axon MAX+ (MK1)', model: 'SA81BHMW', mode: 'CR', url: AXON_CDN + 'Axon_Max_Modified_CR_Mode.sfw?v=1679588434', size: 15152, sha256: '1e7428593cac311dea15f470f6ae194ff128bef9de134d6679b4fefbd1985631' },
+  ];
+  // Shown in the picker but can't be flashed, with the reason.
+  const UNAVAILABLE = [
+    { servo: 'Axon MINI MK2 / MAX MK2', why: 'Needs Axon’s Programmer MK2 (a different USB box and protocol), which this app can’t drive yet. Use Axon Software MK2.' },
+    { servo: 'Axon MICRO+ (MK1)', why: 'Axon hasn’t published Mode firmware files for it.' },
+    { servo: 'AGFRC and other generic servos', why: 'No official mode firmware has been published for them.' },
+  ];
+  const ALLOWED_DOWNLOAD = /^https:\/\/cdn\.shopify\.com\/s\/files\/1\/0657\/9182\/0008\/files\/[A-Za-z0-9_]+\.sfw\?v=\d+$/;
+
+  async function sha256Hex(bytes) {
+    const d = await crypto.subtle.digest('SHA-256', Uint8Array.from(bytes));
+    return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  /** The catalog entry a file is, by SHA-256, or null for any other file. */
+  async function official(bytes) {
+    const h = await sha256Hex(bytes);
+    return CATALOG.find((c) => c.sha256 === h) || null;
+  }
+
   /** Best guess from the file name, for display only ("Axon_Mini_Modified_CR_Mode.sfw"). */
   function guessMode(fileName) {
     const n = String(fileName || '');
@@ -173,5 +205,5 @@
     return null;
   }
 
-  return { parse, decrypt, decryptBlock, guessMode, FirmwareError, KEY, PAGE, MIN_ADDR };
+  return { parse, decrypt, decryptBlock, guessMode, FirmwareError, KEY, PAGE, MIN_ADDR, CATALOG, UNAVAILABLE, ALLOWED_DOWNLOAD, sha256Hex, official };
 });

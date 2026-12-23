@@ -156,14 +156,36 @@ test('failure mid-flash stops, reports erased firmware, and can be repaired', as
   m.failAt = 4; // second write
   await assert.rejects(p.flashFirmware(fw), (e) => e.stage === 'write' && e.firmwareTouched === true);
   assert.equal(m.ended, true);
-  // the servo can't identify now in real life; repair by model only
+  // the servo can't identify now; repair by model only
+  await assert.rejects(p.readServo());
   m.failAt = 0;
   await assert.rejects(p.flashFirmware(fw, { recover: { model: 'SA81BHMW' } }), /being repaired/);
   await p.flashFirmware(fw, { recover: { model: 'SA33' } });
   for (const [a, v] of fw.image) assert.equal(m.flash[a], v);
+  assert.equal((await p.readServo()).name, 'SA33'); // works again
 });
 
-test('the real Axon files parse, if present locally (not in the repo)', (t) => {
+test('a servo that still answers never takes the repair shortcut', async () => {
+  // repair remembered for SA33, but a healthy MAX (SA81BHMW) is plugged in
+  const m = new A.MockServo({ family: A.FAMILY.UPL });
+  'SA81BHMW'.split('').forEach((c, i) => (m.P[0x40 + i] = c.charCodeAt(0)));
+  const p = new A.Programmer(m, { delay: 0 });
+  await assert.rejects(p.flashFirmware(F.parse(sfw(image())), { recover: { model: 'SA33' } }), /for SA33, but the servo is SA81BHMW/);
+  assert.equal(m.packets.filter((x) => A.FLASH_CMDS.has(x[1])).length, 0);
+});
+
+test('catalog: official entries are Axon links with pinned checksums', async () => {
+  for (const c of F.CATALOG) {
+    assert.match(c.url, F.ALLOWED_DOWNLOAD);
+    assert.match(c.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(['SA33', 'SA81BHMW'].includes(c.model) && ['CR', 'Servo'].includes(c.mode));
+  }
+  assert.equal(new Set(F.CATALOG.map((c) => c.id)).size, F.CATALOG.length);
+  assert.ok(!F.ALLOWED_DOWNLOAD.test('https://evil.example/Axon_Mini_Servo_Mode.sfw?v=1'));
+  assert.equal(await F.official(sfw(image())), null);
+});
+
+test('the real Axon files parse, if present locally (not in the repo)', async (t) => {
   const dir = process.env.AXON_SFW_DIR;
   if (!dir) return t.skip('set AXON_SFW_DIR to a folder with Axon .sfw files');
   const fs = require('node:fs');
@@ -171,5 +193,8 @@ test('the real Axon files parse, if present locally (not in the repo)', (t) => {
     const fw = F.parse(fs.readFileSync(`${dir}/${f}`));
     assert.match(fw.model, /^(SA33|SA81BHMW)$/);
     assert.deepEqual(fw.boot, [0x08, 0x01]);
+    const entry = await F.official(fs.readFileSync(`${dir}/${f}`));
+    assert.ok(entry, `${f} matches a catalog checksum`);
+    assert.equal(entry.model, fw.model);
   }
 });

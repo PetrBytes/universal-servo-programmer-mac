@@ -30,6 +30,7 @@
     saveProfile: async (n, d) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)])); a.download = n + '.servoprofile.json'; a.click(); return a.download; },
     openProfile: async () => null,
     openFirmware: async () => null,
+    getFirmware: async () => { throw new Error('Downloading firmware only works in the Mac app.'); },
     openAxonDownloads: async () => window.open(AXON_FW_PAGE),
     saveBackup: async () => null,
     listBackups: async () => [],
@@ -806,49 +807,92 @@
   }
 
   /*
-   * Switch Mode: flash one of Axon's .sfw firmware files (Servo Mode or CR Mode),
-   * exactly like the Windows tool's Mode button. The files come from Axon; the app
-   * doesn't ship them.
+   * Switch Mode: flash Servo Mode or CR Mode firmware, like the Windows tool's Mode
+   * button. Pick a built-in entry (downloaded from Axon's own link and checked
+   * against a known SHA-256) or a .sfw file from this Mac. Every file, built-in or
+   * not, is decrypted and fully checked, and must name the same model as the servo.
    */
+  const setRepair = (r) => { st.repair = r; LS.set('flashRepair', r); };
+  const modeLabel = (m) => (m === 'CR' ? 'CR Mode (continuous rotation)' : m === 'Servo' ? 'Servo Mode (normal)' : 'firmware');
+
+  function firmwarePicker(target, repairing) {
+    let chosen = null;
+    const wrap = el('div');
+    wrap.appendChild(el('p', 'sheet-text', repairing
+      ? `Repairing ${target}: its last flash didn’t finish. Pick ${target} firmware.`
+      : `Servo: ${target}. Only firmware made for ${target} can be picked.`));
+    const ul = el('ul', 'fw-list');
+    const add = (title, sub, ok, id) => {
+      const li = el('li', ok ? '' : 'off');
+      li.append(el('b', '', title), el('span', '', sub));
+      if (ok) li.addEventListener('click', () => { chosen = id; ul.querySelectorAll('li').forEach((x) => x.classList.toggle('sel', x === li)); });
+      ul.appendChild(li);
+    };
+    const mine = F.CATALOG.filter((c) => c.model === target);
+    mine.forEach((c) => add(`${c.servo} · ${modeLabel(c.mode)}`, 'Official Axon file, downloaded from Axon and checked', true, c.id));
+    F.CATALOG.filter((c) => c.model !== target).forEach((c) => add(`${c.servo} · ${c.mode} Mode`, `For ${c.model} servos, not this one`, false));
+    F.UNAVAILABLE.forEach((u) => add(u.servo, u.why, false));
+    wrap.appendChild(ul);
+    if (!mine.length) wrap.appendChild(el('p', 'sheet-text', `There’s no built-in firmware for ${target}. You can still choose a .sfw file made for ${target}.`));
+    return sheet('Switch Mode', wrap, [
+      { label: 'Cancel', value: null, cls: 'subtle' },
+      { label: 'Choose File from Mac…', value: 'file' },
+      { label: 'Next', value: 'pick', cls: 'primary' },
+    ]).then((v) => (v === 'pick' ? (chosen ? { id: chosen } : 'none') : v));
+  }
+
   async function switchMode() {
     if (!st.prog || st.busy) return;
-    const repair = st.repair;
+    // A servo that reads fine is flashed normally, whatever a past failed flash left behind.
+    const repair = st.repair && !(st.servo && st.present) ? st.repair : null;
     if (!repair && (!st.servo || !st.present || !A.FLASHABLE.has(st.servo.family))) return;
     if (!repair && dirty()) {
       const ok = await native.confirm({ message: 'Discard unsaved changes?', detail: 'Write or discard your changes before switching mode.', ok: 'Discard', destructive: true });
       if (!ok) return;
     }
-    const file = await native.openFirmware();
-    if (!file) return;
-    let fw;
-    try { fw = F.parse(new Uint8Array(file.data)); }
-    catch (e) { toast(`${file.name}: ${e.message}`, 'bad'); return; }
     const target = repair ? repair.model : (st.servo.name || '').replace(/ /g, '');
+    let pick = await firmwarePicker(target, !!repair);
+    while (pick === 'none') { toast('Pick a firmware first, or choose a file.', 'warn', { quiet: true }); pick = await firmwarePicker(target, !!repair); }
+    if (!pick) return;
+
+    let file;
+    try {
+      if (pick === 'file') file = await native.openFirmware();
+      else file = await busy('Getting firmware…', () => native.getFirmware(pick.id), { silent: true });
+    } catch (e) { toast(e.message || String(e), 'bad'); return; }
+    if (!file) return;
+
+    let fw, entry;
+    try {
+      fw = F.parse(new Uint8Array(file.data));
+      entry = await F.official(file.data);
+    } catch (e) { toast(`${file.name}: ${e.message}`, 'bad'); return; }
     if (fw.model !== target) {
-      toast(`${file.name} is for ${fw.model} servos, but this servo is ${target || 'unnamed'}. Pick the file for ${target}.`, 'bad');
+      toast(`${file.name} is for ${fw.model} servos, but this servo is ${target || 'unnamed'}. Nothing was flashed.`, 'bad');
       return;
     }
-    const mode = F.guessMode(file.name);
+    const mode = entry ? entry.mode : F.guessMode(file.name);
     const wrap = el('div');
-    wrap.appendChild(el('p', 'sheet-text', `${file.name}: firmware for ${fw.model}${mode ? `, ${mode} Mode` : ''} (${fw.records} records, ${fw.pages.length} pages).`));
+    wrap.appendChild(el('p', 'sheet-text', `${entry ? `${entry.servo}, ${modeLabel(entry.mode)}. Official Axon file (checksum verified).` : `${file.name}: firmware for ${fw.model}${mode ? `, ${mode} Mode` : ''}.`}`));
+    if (!entry) wrap.appendChild(el('p', 'sheet-text', '⚠️ This isn’t one of Axon’s official files. It passed every check the app can do, but only flash files you trust.'));
     wrap.appendChild(el('p', 'sheet-text', repair
       ? 'The last flash didn’t finish, so the servo has no working firmware. This flashes it again.'
-      : `This replaces the servo’s firmware, like the Mode button in Axon’s Windows software. It takes about ${Math.max(5, Math.round(fw.steps.length * 0.04))} seconds.`));
-    wrap.appendChild(el('p', 'sheet-text', '⚠️ Don’t unplug the servo or the programmer until it says it’s done. If it stops halfway, the servo won’t work until it’s flashed again.'));
-    wrap.appendChild(el('p', 'sheet-text', 'Check the settings after switching. A backup of the current settings was saved when the servo was read.'));
+      : `This replaces the servo’s firmware. It takes about ${Math.max(5, Math.round(fw.steps.length * 0.04))} seconds.`));
+    wrap.appendChild(el('p', 'sheet-text', '⚠️ Don’t unplug the servo or the programmer, and keep the Mac awake, until it says it’s done. If it stops halfway, the app will offer to flash it again.'));
+    wrap.appendChild(el('p', 'sheet-text', 'Check the settings afterwards. A backup of the current settings was saved when the servo was read.'));
     const go = await sheet(`Flash ${mode ? mode + ' Mode' : 'firmware'} to ${target}?`, wrap, [
       { label: 'Cancel', value: false, cls: 'subtle' },
-      { label: 'Flash Firmware', value: true, cls: 'primary danger' },
+      { label: entry ? 'Flash Firmware' : 'Flash Unofficial File', value: true, cls: 'primary danger' },
     ]);
     if (!go) return;
-    log(`Flashing ${file.name} to ${target}${repair ? ' (repair)' : ''}`, 'usb');
+    log(`Flashing ${file.name}${entry ? ' (official)' : ' (own file)'} to ${target}${repair ? ' (repair)' : ''}`, 'usb');
     const expect = repair ? undefined : { family: st.servo.family, version: st.servo.version, block: Array.from(st.servo.block) };
     try {
       const r = await busy('Flashing firmware…', () => st.prog.flashFirmware(fw, {
         expect, recover: repair ? { model: repair.model } : undefined,
         onProgress: (n, t) => { $('statusSub').textContent = `Step ${n} of ${t} · Don’t unplug the servo`; },
       }));
-      st.repair = null;
+      if (repair) setRepair(null);
       log(`Firmware flashed (${r.steps} steps, boot loader ${r.boot})`, 'ok');
       toast(`Success! ${target} now has ${mode ? mode + ' Mode' : 'the new'} firmware.`, 'ok');
       st.base = st.form = null; st.servo = null;
@@ -857,15 +901,19 @@
       await readServo({ auto: true });
     } catch (e) {
       if (e && e.firmwareTouched) {
-        st.repair = { model: target };
+        setRepair({ model: target });
         st.base = st.form = null; st.servo = null;
         log(`Flash stopped: ${e.message}`, 'bad');
-        showEmpty('Firmware not finished', `The flash stopped part way, so the servo won’t work yet. Keep it plugged in and press <b>Switch Mode</b> to flash ${target} again (any ${target} file works), or use Axon’s Windows software.`);
+        showRepair();
       } else if (e) {
         log(`Flash not started: ${e.message}`, 'warn');
       }
       updateButtons();
     }
+  }
+  function showRepair() {
+    const m = st.repair.model;
+    showEmpty('Firmware not finished', `A flash of this ${m} servo stopped part way, so it won’t work yet. Keep it plugged in and press <b>Switch Mode</b> to flash ${m} firmware again (either mode works), or use Axon’s Windows software.`);
   }
 
   async function saveProfile() {
@@ -1192,6 +1240,8 @@
     log(`App started (version ${info.version})`);
     renderUpdate(await native.update.state().catch(() => ({ status: 'idle' })));
     setEmptyButtons(true);
+    st.repair = LS.get('flashRepair', null);
+    if (st.repair) log(`A firmware flash of a ${st.repair.model} servo didn’t finish. Use Switch Mode to flash it again.`, 'warn');
     if (!st.settings.onboarded) openWelcome();
 
     if (navigator.hid) {

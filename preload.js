@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('native', {
   saveProfile: (suggestedName, data) => invoke('profile:save', { suggestedName, data }),
   openProfile: () => invoke('profile:open'),
   openFirmware: () => invoke('firmware:open'),
+  getFirmware: (id) => invoke('firmware:get', id),
   openAxonDownloads: () => invoke('open:axon-firmware'),
   saveBackup: (data) => invoke('backup:save', data),
   listBackups: () => invoke('backup:list'),

@@ -7,7 +7,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/protocol.test.js test/updater.test.js"
+    "test": "node --test test/protocol.test.js test/firmware.test.js test/updater.test.js"
   },
   "devDependencies": {
     "@electron/packager": "^18.4.4",

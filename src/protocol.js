@@ -109,6 +109,22 @@
   const ALLOWED_CMDS = new Set([0x91, 0x90, 0x8a, 0xcd, 0xcb, 0x5a]);
 
   /*
+   * Firmware ("Mode") commands, as sent by the Windows tool's Mode button.
+   * They never go through _packet (ALLOWED_CMDS above still blocks them there).
+   * Only flashFirmware() can send them, and only while it is running.
+   *   0x80 enter boot loader, reply 'V' + 3 version chars + 2 boot bytes
+   *   0x81 key exchange: 22 random bytes out, 22 back, session key = out XOR back
+   *   0x82 one step, XORed with the session key: erase a page or write a record
+   *   0x83 leave the boot loader (ff 55 aa), also sent to abort
+   */
+  const FLASH = { BOOT: 0x80, KEY: 0x81, STEP: 0x82, END: 0x83 };
+  const FLASH_CMDS = new Set(Object.values(FLASH));
+  const FLASH_LEN = 22;
+  const ERASE_OK = 0x55;
+  // Families with an Axon "Mode" firmware (the files name the model: SA33 MINI, SA81BHMW MAX).
+  const FLASHABLE = new Set(['AAS', 'UPL']);
+
+  /*
    * SAFETY. The only parameter-block bytes a write may change, per family.
    * These are exactly the bytes the Windows software's encoders touch.
    * Everything else (calibration, identity, unknown bytes) is always copied
@@ -150,6 +166,17 @@
   const olTimeOf = (b) => Math.round(b * 0.102 * 10) / 10;
 
   class ProtocolError extends Error {}
+  /** A firmware flash that failed. firmwareTouched: the old firmware was already (partly) erased. */
+  class FlashError extends ProtocolError {
+    constructor(message, { stage, firmwareTouched = false } = {}) { super(message); this.stage = stage; this.firmwareTouched = firmwareTouched; }
+  }
+  const defaultRandom = (n) => {
+    const b = new Uint8Array(n);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(b);
+    else for (let i = 0; i < n; i++) b[i] = Math.floor(Math.random() * 256);
+    return b;
+  };
+  const modelOf = (name) => String(name || '').replace(/ /g, '');
 
   /* ---------------------------------------------------------------- codec */
 
@@ -623,6 +650,129 @@
       });
     }
 
+    /* ------------------------------------------------- firmware (Mode) */
+
+    async _flashPacket(cmd, payload) {
+      if (!this._flashing || !FLASH_CMDS.has(cmd)) throw new ProtocolError(`Blocked command 0x${cmd.toString(16)}.`);
+      const out = new Uint8Array(64);
+      out[0] = REPORT_ID; out[1] = cmd;
+      out.set(payload, 2);
+      if (this.delay) await sleep(this.delay);
+      const r = await this.t.exchange(out);
+      if (!r || r.length < 5) throw new ProtocolError('No reply from programmer.');
+      return r;
+    }
+
+    /** One XORed 22-byte step, like the Windows tool: random padding, then XOR with the session key. */
+    async _flashStep(plain, key, random) {
+      const buf = random(FLASH_LEN);
+      buf.set(plain, 0);
+      for (let i = 0; i < FLASH_LEN; i++) buf[i] ^= key[i];
+      const r = await this._flashPacket(FLASH.STEP, Uint8Array.of(FLASH_LEN, ...buf));
+      return r[1] !== 0 && r[2] === 0 ? r[5] : null;
+    }
+
+    _flashEnd() {
+      const p = new Uint8Array(FLASH_LEN + 1);
+      p[0] = FLASH_LEN; p[1] = 0xff; p[2] = 0x55; p[3] = 0xaa;
+      return this._flashPacket(FLASH.END, p);
+    }
+
+    /**
+     * Flash an Axon .sfw firmware (parsed by AxonFirmware.parse), the same way
+     * the Windows tool's Mode button does. This is how a servo is switched
+     * between Servo Mode and CR Mode.
+     *
+     * Safety, before anything is erased:
+     *  - the servo must identify as AAS/UPL and its model name must equal the
+     *    file's (SA33 file only on a SA33 servo), and it must be the servo the
+     *    user read (expect.block identity bytes);
+     *  - the boot loader must answer 'V..' and its two boot bytes must match the
+     *    file's header (Windows "Error 1030");
+     *  - the file itself was fully checked by the parser (no boot loader area,
+     *    every write goes to a page erased first, checksums).
+     * Every erase must answer 0x55 and every write must echo the record's
+     * checksum, or the flash stops and the boot loader is told to stop (0x83).
+     *
+     * recover: { model } to re-flash a servo whose firmware a failed flash
+     * already erased (it can't identify any more). Only the model remembered
+     * from that servo is accepted. If the plugged-in servo does identify, the
+     * normal checks apply instead, so a healthy servo of another model can't
+     * receive the remembered model's firmware.
+     */
+    flashFirmware(fw, { expect, recover, onProgress = () => {}, random = defaultRandom } = {}) {
+      return this._lock(async () => {
+        if (!fw || !fw.steps || !fw.model) throw new FlashError('No firmware file loaded.', { stage: 'check' });
+        // A servo that still answers is never treated as "being repaired": it gets every normal check.
+        let answers = null;
+        if (recover) answers = await this._identify().then((id) => (id.family ? id : null), () => null);
+        if (recover && !answers) {
+          if (modelOf(recover.model) !== fw.model) throw new FlashError(`This firmware is for ${fw.model}, but the servo being repaired is ${recover.model}. Nothing was flashed.`, { stage: 'check' });
+        } else {
+          const id = answers || await this._identify();
+          if (!id.family) throw new FlashError('No servo detected. Nothing was flashed.', { stage: 'check' });
+          if (!FLASHABLE.has(id.family)) throw new FlashError(`Mode switching isn't available for ${id.family} servos. Nothing was flashed.`, { stage: 'check' });
+          const block = await this._read(CMD.READ_PARAMS, 0, blockLen(id.family));
+          if (expect) {
+            if (expect.family !== id.family || expect.version !== id.version) throw new FlashError('A different servo is plugged in now. Read it first. Nothing was flashed.', { stage: 'check' });
+            if (expect.block) for (const i of identityBytes(id.family)) {
+              if (block[i] !== expect.block[i]) throw new FlashError('A different servo is plugged in now. Read it first. Nothing was flashed.', { stage: 'check' });
+            }
+          }
+          const name = modelOf(decodeInfo(block, id.family).name);
+          if (name !== fw.model) throw new FlashError(`This firmware is for ${fw.model}, but the servo is ${name || 'unnamed'}. Nothing was flashed.`, { stage: 'check' });
+        }
+
+        this._flashing = true;
+        let touched = false;
+        let stage = 'boot';
+        const fail = async (msg) => {
+          try { await this._flashEnd(); } catch { /* best effort */ }
+          throw new FlashError(msg, { stage, firmwareTouched: touched });
+        };
+        try {
+          const b = await this._flashPacket(FLASH.BOOT, Uint8Array.of(4, 1, 2, 3, 4));
+          const v = b.subarray(5, 11);
+          if (b[1] === 0 || b[2] !== 0 || v[0] !== 0x56) await fail('The servo’s boot loader didn’t answer. Nothing was flashed.');
+          const boot = String.fromCharCode(v[0], v[1], v[2], v[3]);
+          if (v[1] === 0x30 && v[3] === 0x32) await fail(`Boot loader ${boot} is too old to update. Nothing was flashed.`);
+          if (v[4] !== fw.boot[0] || v[5] !== fw.boot[1]) await fail('This firmware doesn’t match the servo’s boot loader (Windows error 1030). Nothing was flashed.');
+
+          stage = 'key';
+          const mine = random(FLASH_LEN);
+          const kr = await this._flashPacket(FLASH.KEY, Uint8Array.of(FLASH_LEN, ...mine));
+          if (kr[1] === 0 || kr[2] !== 0) await fail('The servo didn’t accept the update (key exchange). Nothing was flashed.');
+          const key = new Uint8Array(FLASH_LEN);
+          for (let i = 0; i < FLASH_LEN; i++) key[i] = mine[i] ^ kr[5 + i];
+
+          const total = fw.steps.length;
+          for (let n = 0; n < total; n++) {
+            const s = fw.steps[n];
+            if (s.op === 'erase') {
+              stage = 'erase'; touched = true;
+              const got = await this._flashStep(Uint8Array.of(0x0a, s.page >> 8, s.page & 0xff), key, random);
+              if (got !== ERASE_OK) await fail(`Erase failed at page 0x${s.page.toString(16)}.`);
+            } else {
+              stage = 'write';
+              const rec = Uint8Array.of(0x3a, s.data.length, s.addr >> 8, s.addr & 0xff, 0x00, ...s.data);
+              const got = await this._flashStep(rec, key, random);
+              if (got !== s.checksum) await fail(`Write failed at 0x${s.addr.toString(16)} (step ${n + 1} of ${total}).`);
+            }
+            onProgress(n + 1, total);
+          }
+          stage = 'end';
+          await this._flashEnd();
+          return { boot, steps: total, model: fw.model };
+        } catch (e) {
+          if (e instanceof FlashError) throw e;
+          try { await this._flashEnd(); } catch { /* best effort */ }
+          throw new FlashError(`${e.message || e}`, { stage, firmwareTouched: touched });
+        } finally {
+          this._flashing = false;
+        }
+      });
+    }
+
     factoryDefault() {
       return this._lock(async () => {
         const id = await this._identify().catch(() => ({}));
@@ -695,6 +845,9 @@
       this.packets.push(Array.from(out.subarray(0, 5)));
       const r = new Uint8Array(64);
       r[0] = REPORT_ID; r[1] = 1; r[2] = 0;
+      if (FLASH_CMDS.has(out[1])) return this._boot(out, r);
+      // A servo whose firmware was erased by an unfinished flash only answers its boot loader.
+      if (this.flashIncomplete && out[1] !== CMD.MODULE_STATUS && out[1] !== CMD.MODULE_INIT) { r[1] = 0; return r; }
       const cmd = out[1], addr = (out[2] << 8) | out[3], n = out[4];
       if (out[0] !== REPORT_ID || n > CHUNK) { r[1] = 0; return r; }
       if (!this.present && cmd !== CMD.MODULE_STATUS && cmd !== CMD.MODULE_INIT) { r[1] = 0; return r; }
@@ -718,12 +871,67 @@
       r.set(d.subarray(a, a + n), 5);
       return r;
     }
+
+    /*
+     * Simulated boot loader for the firmware commands (tests and demo).
+     * flash: 64 KB code memory; bootVersion / bootBytes: what 0x80 answers;
+     * failAt: make step number n (1-based, counting 0x82 packets) fail.
+     */
+    _boot(out, r) {
+      if (!this.flash) { this.flash = new Uint8Array(0x10000).fill(0xff); this.erasedPages = []; this.stepCount = 0; }
+      if (!this.present) { r[1] = 0; return r; }
+      const cmd = out[1];
+      if (cmd === FLASH.BOOT) {
+        this.inBoot = true; this.key = null; this.sessionFailed = false;
+        const v = this.bootVersion || 'V1.2';
+        const bb = this.bootBytes || [0x08, 0x01];
+        r.set([...v].map((c) => c.charCodeAt(0)).concat(bb), 5);
+        return r;
+      }
+      if (cmd === FLASH.END) {
+        this.inBoot = false; this.key = null;
+        this.ended = (out[3] === 0xff && out[4] === 0x55 && out[5] === 0xaa);
+        if (this.ended && !this.sessionFailed) this.flashIncomplete = false;
+        r[5] = 0x55;
+        return r;
+      }
+      if (!this.inBoot || out[2] !== FLASH_LEN) { r[1] = 0; return r; }
+      if (cmd === FLASH.KEY) {
+        const mine = new Uint8Array(FLASH_LEN);
+        for (let i = 0; i < FLASH_LEN; i++) mine[i] = (i * 37 + 11 + this.packets.length) & 0xff;
+        this.key = out.slice(3, 3 + FLASH_LEN).map((b, i) => b ^ mine[i]);
+        r.set(mine, 5);
+        return r;
+      }
+      if (!this.key) { r[1] = 0; return r; }
+      const d = out.slice(3, 3 + FLASH_LEN).map((b, i) => b ^ this.key[i]);
+      this.stepCount++;
+      if (this.failAt === this.stepCount) { this.sessionFailed = true; r[5] = 0; return r; }
+      if (d[0] === 0x0a) {
+        const page = (d[1] << 8) | d[2];
+        if (page < 0x400 || page % 0x200) { r[5] = 0; return r; }
+        this.flash.fill(0xff, page, page + 0x200);
+        this.flashIncomplete = true;
+        this.erasedPages.push(page);
+        r[5] = 0x55;
+        return r;
+      }
+      if (d[0] === 0x3a) {
+        const n = d[1], addr = (d[2] << 8) | d[3];
+        let sum = n + d[2] + d[3] + d[4];
+        for (let i = 0; i < n; i++) { this.flash[addr + i] &= d[5 + i]; sum += d[5 + i]; }
+        r[5] = (0x100 - (sum & 0xff)) & 0xff;
+        return r;
+      }
+      r[1] = 0;
+      return r;
+    }
   }
 
   return {
     VENDOR_ID, PRODUCT_ID, REPORT_ID, PARAM_LEN, CMD, FAMILY, LIMITS,
     PPM_RANGES, NB_RANGE, SSR_RANGE, LOST_PPM, SIGNAL_MODES, AGF, AGF_OL_STEP,
-    Programmer, MockServo, ProtocolError,
+    Programmer, MockServo, ProtocolError, FlashError, FLASH, FLASH_CMDS, FLASHABLE,
     decode, encode, decodeInfo, hardCheck, softCheck, WRITABLE, FACTORY_RESET, ALLOWED_CMDS, IDENTITY_BYTES,
     AGF_IDENTITY_BYTES, blockLen, writableFor, identityBytes, agfHasOTP,
   };
